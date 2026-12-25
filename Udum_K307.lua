@@ -29,6 +29,8 @@ local Defaults = {
     KillRateCap = 0,
     FarmRange = 500,
     FarmGap = 6,
+    TeleNape = true,
+    NapeStandGap = 5,
     AutoApproach = true,
     SmoothApproach = true,
     SmoothStep = 24,
@@ -671,11 +673,37 @@ Targeting.getTitans = function(force)
 end
 
 Targeting.napePos = function(model)
+    local nape = model:FindFirstChild("Nape", true) or model:FindFirstChild("Neck", true)
+    if nape and nape:IsA("BasePart") then
+        local back = nape.CFrame.LookVector * -1
+        return nape.Position + back * 0.9
+    end
+    local head = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidHead")
+        or model:FindFirstChild("UpperHead") or model:FindFirstChild("LowerHead")
+    if head and head:IsA("BasePart") then
+        local back = head.CFrame.LookVector * -1
+        return head.Position + back * (head.Size.Z * 0.65 + 0.5) - Vector3.new(0, head.Size.Y * 0.12, 0)
+    end
     local torso = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
         or model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
     if not torso then return nil end
     local back = torso.CFrame.LookVector * -1
     return torso.Position + back * 1.5 + Vector3.new(0, torso.Size.Y * 0.65 + 1.2, 0)
+end
+
+Targeting.standPos = function(model)
+    local nape = Targeting.napePos(model)
+    if not nape then return nil, nil end
+    local anchor = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidHead")
+        or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
+        or model:FindFirstChild("HumanoidRootPart")
+    local backDir = Vector3.new(0, 1, 0)
+    if anchor and anchor:IsA("BasePart") then
+        local lv = anchor.CFrame.LookVector
+        local flat = Vector3.new(lv.X, 0, lv.Z)
+        if flat.Magnitude > 0.001 then backDir = flat.Unit * -1 end
+    end
+    return nape + backDir * (CFG.NapeStandGap or 5) + Vector3.new(0, 0.5, 0), nape
 end
 
 Targeting.pick = function()
@@ -980,7 +1008,31 @@ Farm.tick = function()
         end
         return
     end
-    if CFG.AutoApproach and myHRP then
+    if CFG.TeleNape then
+        local stand, napePos = Targeting.standPos(target.model)
+        if stand and napePos then
+            local dist = (stand - myHRP.Position).Magnitude
+            if dist > 3 or os.clock() - (State.LastNapeTele or 0) > 0.6 then
+                State.LastNapeTele = os.clock()
+                State.Status = "TELE NAPE"
+                pcall(function()
+                    myHRP.CFrame = CFrame.lookAt(stand, napePos)
+                end)
+            end
+        else
+            local d = (target.hrp.Position - myHRP.Position).Magnitude
+            if d > (CFG.FarmGap or 6) + 2 and os.clock() - State.LastApproach > 0.45 then
+                State.LastApproach = os.clock()
+                local dir = (target.hrp.Position - myHRP.Position).Unit
+                local step = CFG.SmoothApproach
+                    and math.min(d - (CFG.FarmGap or 6), CFG.SmoothStep or 16)
+                    or math.max(d - (CFG.FarmGap or 6), 0)
+                pcall(function()
+                    myHRP.CFrame = CFrame.lookAt(myHRP.Position + dir * step, target.hrp.Position)
+                end)
+            end
+        end
+    elseif CFG.AutoApproach and myHRP then
         local d = (target.hrp.Position - myHRP.Position).Magnitude
         if d > (CFG.FarmGap or 6) + 2 and os.clock() - State.LastApproach > 0.45 then
             State.LastApproach = os.clock()
@@ -1713,6 +1765,8 @@ UI.build = function()
         toggle(s1, "Lai gan tu tung buoc", "SmoothApproach", nil, 6)
         slider(s1, "Buoc di (studs)", "SmoothStep", 4, 40, 0, 7)
         toggle(s1, "Chi danh gay (nape)", "NapeOnly", nil, 8)
+        toggle(s1, "Fly dem gay (tele nape)", "TeleNape", nil, 9)
+        slider(s1, "Dung sau gay (studs)", "NapeStandGap", 2, 12, 0, 10)
 
         local s2 = section(R, "Hoa luc", 1)
         toggle(s2, "Burst fire (danh day)", "BurstFire", nil, 1)
@@ -1893,7 +1947,7 @@ UI.build = function()
     tabButtons["Farm"].TextColor3 = Color3.fromRGB(255, 255, 255)
     tabPages["Farm"].holder.Visible = true
     saveConfig()
-    notify("Udum K307", "Chay: bat Spy -> danh tay 1 phat -> bat Farm", 6)
+    notify("Udum K307", "Tele nape dang bat: bay len gay titan roi chem. Bat Spy + danh tay 1 phat de hoc remote.", 6)
 end
 
 -- ============================== ANTI-AFK ==============================
