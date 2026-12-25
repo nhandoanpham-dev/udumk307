@@ -27,13 +27,15 @@ local Defaults = {
     AttackDelayMin = 0.30,
     AttackDelayMax = 0.75,
     KillRateCap = 0,
-    FarmRange = 90,
+    FarmRange = 500,
     FarmGap = 6,
     AutoApproach = true,
     SmoothApproach = true,
-    SmoothStep = 16,
+    SmoothStep = 24,
     BurstFire = true,
     NapeOnly = false,
+    ForceSwing = true,
+    M1Aim = true,
     AutoRetreat = true,
     RetreatHP = 0.3,
     AoE = true,
@@ -165,6 +167,7 @@ local State = {
     IdleUntil = 0,
     PanicStop = false,
     Busy = false,
+    SwingAt = 0,
     NoTargetSince = 0,
     ThreatRisk = 0,
     ThreatPaused = false,
@@ -347,30 +350,59 @@ AntiBan.audit = function()
 end
 
 -- ============================== REMOTE CACHE ==============================
-local RemoteCache = { all = {}, events = {}, functions = {}, byName = {}, built = false }
+local RemoteCache = { all = {}, events = {}, functions = {}, byName = {}, built = false, watched = false }
+
+local function cacheRemote(o)
+    if o.ClassName ~= "RemoteEvent" and o.ClassName ~= "RemoteFunction" then return end
+    table.insert(RemoteCache.all, o)
+    RemoteCache.byName[o.Name] = o
+    if o.ClassName == "RemoteEvent" then
+        table.insert(RemoteCache.events, o)
+    else
+        table.insert(RemoteCache.functions, o)
+    end
+end
 
 RemoteCache.build = function(force)
     if RemoteCache.built and not force then return end
-    RemoteCache.all, RemoteCache.events, RemoteCache.functions, RemoteCache.byName = {}, {}, {}, {}
-    local roots = { RS, workspace }
-    for _, root in ipairs(roots) do
-        local ok, list = pcall(function() return root:GetDescendants() end)
+    if not RemoteCache.built then
+        -- Quet lan dau: toan bo game (bat ca remote sinh runtime trong PlayerScripts/PlayerGui)
+        RemoteCache.all, RemoteCache.events, RemoteCache.functions, RemoteCache.byName = {}, {}, {}, {}
+        local ok, list = pcall(function() return game:GetDescendants() end)
         if ok and list then
-            for _, o in ipairs(list) do
-                if o.ClassName == "RemoteEvent" or o.ClassName == "RemoteFunction" then
-                    table.insert(RemoteCache.all, o)
-                    RemoteCache.byName[o.Name] = o
-                    if o.ClassName == "RemoteEvent" then
-                        table.insert(RemoteCache.events, o)
-                    else
-                        table.insert(RemoteCache.functions, o)
+            for _, o in ipairs(list) do cacheRemote(o) end
+        end
+        RemoteCache.built = true
+        log(1, "RemoteCache full scan:", #RemoteCache.all, "remotes")
+    else
+        -- Quet nhe nhac lai: chi RS + workspace, dedupe theo ten
+        local added = 0
+        for _, root in ipairs({ RS, workspace }) do
+            local ok2, list2 = pcall(function() return root:GetDescendants() end)
+            if ok2 and list2 then
+                for _, o in ipairs(list2) do
+                    if (o.ClassName == "RemoteEvent" or o.ClassName == "RemoteFunction")
+                        and RemoteCache.byName[o.Name] == nil then
+                        cacheRemote(o)
+                        added = added + 1
                     end
                 end
             end
         end
+        if added > 0 then log(1, "RemoteCache refresh: +" .. added) end
     end
-    RemoteCache.built = true
-    log(1, "RemoteCache:", #RemoteCache.all, "remotes")
+end
+
+RemoteCache.watch = function()
+    if RemoteCache.watched then return end
+    RemoteCache.watched = true
+    pcall(function()
+        game.DescendantAdded:Connect(function(o)
+            if o.ClassName == "RemoteEvent" or o.ClassName == "RemoteFunction" then
+                cacheRemote(o)
+            end
+        end)
+    end)
 end
 
 RemoteCache.find = function(pattern)
@@ -430,7 +462,7 @@ local function classifyArg(a)
     if t == "number" then return "num", a end
     if t == "boolean" then return "bool", a end
     if t == "table" then return "tab", nil end
-    return "nil", nil
+    return "str", tostring(a)
 end
 
 local function looksLikeTitanArg(a)
@@ -452,6 +484,7 @@ local function learnRemote(remote, args, argc)
     end
     State.Learned = { name = remote.Name, path = remote:GetFullName(),
         kinds = kinds, vals = vals, argc = argc, at = os.clock() }
+    State.SwingCandidate = nil
     CFG.LearnedName, CFG.LearnedArgc = remote.Name, argc
     CFG.LearnedKinds, CFG.LearnedVals = kinds, vals
     log(1, "LEARNED:", remote.Name, "argc", argc)
@@ -497,15 +530,36 @@ end
 local Hook = { installed = false, fallback = {} }
 
 local function hookSpyCall(remoteName, pack)
-    if not CFG.SpyEnabled then return end
+    -- Auto-Learn khong phu thuoc SpyEnabled: hook luon hoc remote tan cong
+    local n = pack.n or 0
+    local now = os.clock()
+    local inWindow = now - (State.SwingAt or 0) < 1.5
     local first = pack[1]
+    local cur = State.Learned
     if looksLikeTitanArg(first) then
-        local cur = State.Learned
-        if not cur or cur.name ~= remoteName or #cur.kinds ~= (pack.n or 0)
-            or os.clock() - cur.at > 30 then
+        local argc = math.max(n - 1, 0)
+        local fresh = not cur or cur.name ~= remoteName or #cur.kinds ~= argc
+            or os.clock() - cur.at > 60
+        if fresh then
             local args = {}
-            for i = 2, pack.n do args[i - 1] = pack[i] end
-            learnRemote({ Name = remoteName, GetFullName = function() return remoteName end }, args, pack.n - 1)
+            for i = 2, n do args[i - 1] = pack[i] end
+            learnRemote({ Name = remoteName, GetFullName = function() return remoteName end }, args, argc)
+            State.SwingAt = 0
+        end
+    elseif inWindow and n > 0 and n <= 8 then
+        if not cur then
+            -- Correlation: remote phat ngay sau khi ta swing -> u evidence remote tan cong
+            if matchesAny(remoteName,
+                { "attack", "slash", "hit", "swing", "damage", "cut", "skill", "stab", "strike", "blade", "nape" }) then
+                local args = {}
+                for i = 2, n do args[i - 1] = pack[i] end
+                learnRemote({ Name = remoteName, GetFullName = function() return remoteName end }, args, n - 1)
+                State.SwingAt = 0
+            elseif not State.SwingCandidate then
+                local args = {}
+                for i = 2, n do args[i - 1] = pack[i] end
+                State.SwingCandidate = { name = remoteName, args = args }
+            end
         end
     end
     pushSpy("OUT", remoteName, pack)
@@ -555,7 +609,6 @@ local function connectSpy()
     for _, r in ipairs(RemoteCache.events) do
         pcall(function()
             r.OnClientEvent:Connect(function(...)
-                if not CFG.SpyEnabled then return end
                 pushSpy("IN ", r.Name, table.pack(...))
             end)
         end)
@@ -580,14 +633,18 @@ local function isTitanModel(m)
     if m == LP.Character then return false end
     local n = m.Name:lower()
     if n:find("player") then return false end
+    if n:find("effect") or n:find("beam") or n:find("particle") or n:find("camera") then return false end
     if m:FindFirstChildOfClass("Player") then return false end
     local hum = m:FindFirstChildOfClass("Humanoid")
-    if hum then
-        if hum.Health > 0 then return true end
+    if hum and hum.Health > 0 then
+        if n:find("titan") or n:find("abnormal") or n:find("pure") or n:find("crawler") or n:find("elite") then return true end
+        if m:FindFirstChild("Nape", true) or m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso") then return true end
+        return true -- NPC con mau: ung vien muc tieu
     end
-    if n:find("titan") then return true end
+    if n:find("titan") or n:find("abnormal") or n:find("crawler") or n:find("mob") or n:find("enemy") or n:find("npc") then return true end
     if m:FindFirstChild("Nape", true) then return true end
-    if m:FindFirstChild("Torso") and (m:GetAttribute("Health") or m:GetAttribute("HP")) then return true end
+    if (m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso"))
+        and (m:GetAttribute("Health") or m:GetAttribute("HP")) then return true end
     return false
 end
 
@@ -622,27 +679,122 @@ Targeting.napePos = function(model)
 end
 
 Targeting.pick = function()
+    local list = Targeting.getTitans()
+    if #list == 0 then return nil end
     local myHRP = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
     if not myHRP then return nil end
+    local myPos = myHRP.Position
     local best, bs = nil, math.huge
-    for _, e in ipairs(Targeting.getTitans()) do
-        local d = (e.hrp.Position - myHRP.Position).Magnitude
-        local score = d
-        if CFG.FarmMode == "LowestHP" then
-            score = (e.health or 100) * 8 + d
-        elseif CFG.FarmMode == "Nape" then
-            score = d + (e.health or 100)
-        elseif CFG.FarmMode == "AbnormalFirst" then
-            local n = e.model.Name:lower()
-            if n:find("abnormal") or n:find("crawler") or n:find("elite") then
-                score = d - 40
-            else
-                score = d + 25
+    for _, e in ipairs(list) do
+        if e.hrp and e.hrp.Parent then
+            local d = (e.hrp.Position - myPos).Magnitude
+            local hp = e.health or -1
+            local score = d
+            if CFG.FarmMode == "LowestHP" then
+                score = (hp >= 0 and hp or 100) * 8 + d
+            elseif CFG.FarmMode == "Nape" then
+                score = d + (hp >= 0 and hp or 100)
+            elseif CFG.FarmMode == "AbnormalFirst" then
+                local n = e.model.Name:lower()
+                if n:find("abnormal") or n:find("crawler") or n:find("elite") then
+                    score = d - 40
+                else
+                    score = d + 25
+                end
             end
+            if hp >= 0 and hp < 60 then score = score * 0.6 end
+            if score < bs then best, bs = e, score end
         end
-        if score < bs then best, bs = e, score end
     end
     return best
+end
+
+Targeting.nearestInfo = function()
+    local myHRP = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    if not myHRP then return nil, nil end
+    local best, bd = nil, math.huge
+    for _, e in ipairs(Targeting.getTitans()) do
+        local d = (e.hrp.Position - myHRP.Position).Magnitude
+        if d < bd then best, bd = e, d end
+    end
+    return best, bd
+end
+
+-- ============================== FORCE SWING (M1 fallback) ==============================
+local Swing = { last = 0, btn = nil }
+
+local function findM1Button()
+    if Swing.btn and Swing.btn.Parent then return Swing.btn end
+    local gui = LP:FindFirstChild("PlayerGui")
+    if not gui then return nil end
+    local ok, list = pcall(function() return gui:GetDescendants() end)
+    if not ok or not list then return nil end
+    for _, o in ipairs(list) do
+        if o:IsA("TextButton") or o:IsA("ImageButton") then
+            local nm = tostring(o.Name):lower()
+            local tx = (o:IsA("TextButton") and tostring(o.Text) or ""):lower()
+            if nm == "m1" or tx == "m1" or nm:find("attackbtn") or nm:find("attack_button") then
+                Swing.btn = o
+                return o
+            end
+        end
+    end
+    return nil
+end
+
+local function clickAt(x, y)
+    local ok = false
+    pcall(function()
+        local VIM = game:GetService("VirtualInputManager")
+        VIM:SendMouseButtonEvent(x, y, 0, true, game, 1)
+        task.wait(0.05)
+        VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
+        ok = true
+    end)
+    if ok then return true end
+    pcall(function()
+        if mouse1press then
+            mouse1press()
+            task.wait(0.05)
+            pcall(mouse1release)
+            ok = true
+        end
+    end)
+    if ok then return true end
+    pcall(function()
+        if mouse1click then mouse1click(); ok = true end
+    end)
+    return ok
+end
+
+Swing.tap = function(nape)
+    if not CFG.ForceSwing then return false end
+    if os.clock() - Swing.last < 0.35 then return false end
+    local cam = workspace.CurrentCamera
+    if not cam then return false end
+    Swing.last = os.clock()
+    if CFG.M1Aim and nape then
+        pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, nape) end)
+    end
+    local vp = cam.ViewportSize
+    local x, y = vp.X / 2, vp.Y / 2
+    if nape then
+        local ok2, sp = pcall(function() return cam:WorldToViewportPoint(nape) end)
+        if ok2 and sp and sp.Z > 0 then
+            x = clamp(sp.X, 40, vp.X - 40)
+            y = clamp(sp.Y, 60, vp.Y - 60)
+        end
+    end
+    local done = clickAt(x, y)
+    if not done then
+        local b = findM1Button()
+        if b and b.AbsolutePosition then
+            done = clickAt(b.AbsolutePosition.X + b.AbsoluteSize.X / 2,
+                b.AbsolutePosition.Y + b.AbsoluteSize.Y / 2)
+        end
+    end
+    if done then State.SwingAt = os.clock() end
+    return done
 end
 
 -- ============================== FARM ==============================
@@ -650,6 +802,16 @@ local Farm = {}
 
 local function attackTemplate()
     if State.Learned and State.Learned.name then return State.Learned end
+    if State.SwingCandidate then
+        local kinds, vals = {}, {}
+        local args = State.SwingCandidate.args or {}
+        for i = 1, #args do
+            kinds[i], vals[i] = classifyArg(args[i])
+        end
+        State.Learned = { name = State.SwingCandidate.name, path = State.SwingCandidate.name,
+            kinds = kinds, vals = vals, argc = #args, at = 0 }
+        return State.Learned
+    end
     if CFG.LearnedName and CFG.LearnedName ~= "" and CFG.LearnedKinds and CFG.LearnedArgc > 0 then
         State.Learned = { name = CFG.LearnedName, kinds = CFG.LearnedKinds,
             vals = CFG.LearnedVals, argc = CFG.LearnedArgc, at = 0 }
@@ -667,8 +829,8 @@ Farm.findAttackRemote = function()
         if r2 then return r2 end
     end
     local pats = CFG.NapeOnly
-        and { "attack", "slash", "nape", "hit", "swing", "damage", "cut" }
-        or { "attack", "slash", "hit", "swing", "damage", "cut" }
+        and { "attack", "slash", "nape", "hit", "swing", "damage", "cut", "skill", "stab", "strike", "blade" }
+        or { "attack", "slash", "hit", "swing", "damage", "cut", "skill", "stab", "strike", "blade" }
     for _, r in ipairs(RemoteCache.all) do
         if r.Parent and matchesAny(r.Name, pats) then return r end
     end
@@ -695,7 +857,8 @@ Farm.fire = function(target, strat)
     end
     local r = Farm.findAttackRemote()
     if not r then
-        State.Status = "NO REMOTE"
+        State.Status = "M1 MODE"
+        Swing.tap(nape) -- input that: game tu tinh sat thuong, Spy van hoc remote theo
         return false
     end
     local ok, err = fireRemote(r, args)
@@ -723,6 +886,9 @@ Farm.attack = function(target)
         if not ok then break end
         fired = fired + 1
         if i < hits then task.wait(gap) end
+    end
+    if fired == 0 then
+        pcall(function() Swing.tap(Targeting.napePos(target.model)) end)
     end
     if fired > 0 then
         State.Status = "FARMING"
@@ -775,10 +941,19 @@ Farm.tick = function()
     if os.clock() - State.LastFire < AntiBan.humanDelay() then return end
     State.LastFire = os.clock()
 
+    if not (LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")) then
+        State.Status = "WAIT CHAR"
+        return
+    end
     local target = Targeting.pick()
     if not target then
+        local _, nearestDist = Targeting.nearestInfo()
         if State.NoTargetSince == 0 then State.NoTargetSince = os.clock() end
-        State.Status = "NO TARGET"
+        if nearestDist then
+            State.Status = string.format("NO TARGET (%.0fm > %dm)", nearestDist, CFG.FarmRange)
+        else
+            State.Status = "NO TARGET (0 titan)"
+        end
         if CFG.AutoHop and os.clock() - State.NoTargetSince > (CFG.HopIdleSec or 25)
             and os.clock() - Resil.lastRejoin > 60 then
             State.NoTargetSince = os.clock()
@@ -807,7 +982,7 @@ Farm.tick = function()
     end
     if CFG.AutoApproach and myHRP then
         local d = (target.hrp.Position - myHRP.Position).Magnitude
-        if d > (CFG.FarmGap or 6) + 2 and os.clock() - State.LastApproach > 1.0 then
+        if d > (CFG.FarmGap or 6) + 2 and os.clock() - State.LastApproach > 0.45 then
             State.LastApproach = os.clock()
             local dir = (target.hrp.Position - myHRP.Position).Unit
             local step
@@ -1553,7 +1728,8 @@ UI.build = function()
         slider(s3, "% HP lui lai", "RetreatHP", 0.05, 0.8, 2, 2)
 
         local s4 = section(R, "Tinh trang", 2)
-        label(s4, "Farm chay that khi da 'Auto-Learn' remote tan cong: bat Spy, danh tay 1 phat, roi bat farm.", 1, 44)
+        toggle(s4, "Force Swing M1 (fallback khi chua hoc remote)", "ForceSwing", nil, 1)
+        label(s4, "Chua co remote: script tu giat nut M1 (danh that) -> Spy tu hoc remote. Da hoc: farm dung remote that.", 2, 44)
     end
 
     -- ============ KAITUN PAGE ============
@@ -1734,6 +1910,7 @@ end
 
 -- ============================== BOOT ==============================
 RemoteCache.build()
+RemoteCache.watch()
 connectSpy()
 installHook()
 Perf.apply()
@@ -1752,8 +1929,15 @@ task.spawn(function()
                 if CFG.HUD then
                     local mins = math.floor((os.time() - State.BootAt) / 60)
                     UI.hudLabel.Visible = true
-                    UI.hudLabel.Text = string.format("UDUM K307 | %s | Kills %d | KPM %.1f | Uptime %d phut",
-                        State.Status, State.RealKills, kpm(), mins)
+                    local extra = ""
+                    if State.Status == "NO TARGET" then
+                        local _, nd = Targeting.nearestInfo()
+                        extra = nd and (" (gian nhat " .. math.floor(nd) .. "m)") or " (khong thay titan)"
+                    elseif State.Status == "NO REMOTE" then
+                        extra = " (cache=" .. #RemoteCache.all .. ", learned=" .. (State.Learned and State.Learned.name or "khong") .. ")"
+                    end
+                    UI.hudLabel.Text = string.format("UDUM K307 | %s%s | Kills %d | KPM %.1f | Uptime %d phut",
+                        State.Status, extra, State.RealKills, kpm(), mins)
                 else
                     UI.hudLabel.Visible = false
                 end
