@@ -402,6 +402,7 @@ RemoteCache.watch = function()
         game.DescendantAdded:Connect(function(o)
             if o.ClassName == "RemoteEvent" or o.ClassName == "RemoteFunction" then
                 cacheRemote(o)
+                if RemoteCache.onNew then pcall(RemoteCache.onNew, o) end
             end
         end)
     end)
@@ -529,10 +530,12 @@ local function buildReplayArgs(template, target, nape, strat)
 end
 
 -- ============================== UNIFIED HOOK ==============================
-local Hook = { installed = false, fallback = {} }
+local Hook = { installed = false, fallback = {}, outCount = 0, namecall = false }
+local realHookfunction = hookfunction
 
 local function hookSpyCall(remoteName, pack)
     -- Auto-Learn khong phu thuoc SpyEnabled: hook luon hoc remote tan cong
+    Hook.outCount = Hook.outCount + 1
     local n = pack.n or 0
     local now = os.clock()
     local inWindow = now - (State.SwingAt or 0) < 1.5
@@ -567,43 +570,64 @@ local function hookSpyCall(remoteName, pack)
     pushSpy("OUT", remoteName, pack)
 end
 
+local function hookRemoteFn(r)
+    if not r or Hook.fallback[r] then return end
+    Hook.fallback[r] = true
+    if not realHookfunction then return end
+    local ok = pcall(function()
+        local orig = r.FireServer
+        realHookfunction(r.FireServer, function(...)
+            hookSpyCall(r.Name, table.pack(...))
+            return orig(...)
+        end)
+    end)
+    if ok and (Hook.rehookLog == nil or os.clock() - Hook.rehookLog > 5) then
+        Hook.rehookLog = os.clock()
+        log(1, "Spy v2: per-remote hook OK:", r.Name)
+    end
+end
+
+Hook.rehook = function()
+    for _, r in ipairs(RemoteCache.all) do
+        pcall(hookRemoteFn, r)
+    end
+end
+
 local function installHook()
     if Hook.installed then return end
     if hookmetamethod then
-        local orig
-        orig = hookmetamethod(game, "__namecall", function(self, ...)
-            local method = getnamecallmethod()
-            local cls = typeof(self) == "Instance" and self.ClassName or "?"
-            if CFG.SuppressAnalytics and cls == "AnalyticsService"
-                and tostring(method):sub(1, 3) == "Log" then
-                return
-            end
-            if (method == "FireServer" or method == "InvokeServer")
-                and (cls == "RemoteEvent" or cls == "RemoteFunction") then
-                hookSpyCall(self.Name, table.pack(...))
-            end
-            return orig(self, ...)
-        end)
-        Hook.installed = true
-        log(1, "Hook __namecall OK")
-        return
-    end
-    if hookfunction then
-        for _, r in ipairs(RemoteCache.all) do
-            pcall(function()
-                local orig = r.FireServer
-                hookfunction(r.FireServer, function(...)
-                    hookSpyCall(r.Name, table.pack(...))
-                    return orig(...)
-                end)
-                table.insert(Hook.fallback, r)
+        local ok, err = pcall(function()
+            local orig
+            orig = hookmetamethod(game, "__namecall", function(self, ...)
+                local method = getnamecallmethod()
+                local cls = typeof(self) == "Instance" and self.ClassName or "?"
+                if CFG.SuppressAnalytics and cls == "AnalyticsService"
+                    and tostring(method):sub(1, 3) == "Log" then
+                    return
+                end
+                if (method == "FireServer" or method == "InvokeServer")
+                    and (cls == "RemoteEvent" or cls == "RemoteFunction") then
+                    hookSpyCall(self.Name, table.pack(...))
+                end
+                return orig(self, ...)
             end)
+            Hook.namecall = true
+        end)
+        if not ok then
+            Hook.namecall = false
+            log(2, "Hook __namecall loi:", tostring(err))
         end
-        Hook.installed = true
-        log(1, "Hook FireServer fallback OK (", #Hook.fallback, " remotes)")
-        return
+    else
+        Hook.namecall = false
     end
-    log(1, "Khong co hook API - spy chi xem IN")
+    -- SPY v2: hook luon tung remote CA KHI namecall OK
+    -- bat du: goi kieu remote.FireServer(remote, ...) va ham da cache truoc hook
+    Hook.rehook()
+    Hook.installed = true
+    local cnt = 0
+    for _ in pairs(Hook.fallback) do cnt = cnt + 1 end
+    log(1, "SPY v2 ON | namecall:", tostring(Hook.namecall), "| hookfn:", cnt, "remotes",
+        "| de kiem tra: Dump -> xem 'OUT hooks='; danh 1 phat thi so phai tang")
 end
 
 local function connectSpy()
@@ -619,12 +643,28 @@ local function connectSpy()
 end
 
 Spy.dump = function()
-    if not writefile then
-        notify("Udum K307", "Executor khong co writefile", 4)
-        return
+    local txt = table.concat(Spy.log, "\n")
+    local head = "SPY v2 | OUT hooks=" .. Hook.outCount .. " | cache=" .. #RemoteCache.all
+        .. " | learned=" .. (State.Learned and State.Learned.name or "khong")
+        .. " | namecall=" .. tostring(Hook.namecall)
+    print("=== UDUM SPY DUMP | " .. head .. " | " .. #Spy.log .. " dong ===")
+    local counts, order = {}, {}
+    for _, line in ipairs(Spy.log) do
+        local nm = string.match(line, "%[([^%]]+)%]")
+        if nm then
+            if not counts[nm] then counts[nm] = 0; order[#order + 1] = nm end
+            counts[nm] = counts[nm] + 1
+        end
     end
-    pcall(function() writefile("udum_spy_dump.txt", table.concat(Spy.log, "\n")) end)
-    notify("Udum K307", "Dump " .. #Spy.log .. " dong -> udum_spy_dump.txt", 5)
+    table.sort(order, function(a, b) return counts[a] > counts[b] end)
+    for i = 1, math.min(#order, 15) do
+        print(string.format("  %3dx %s", counts[order[i]], order[i]))
+    end
+    for _, line in ipairs(Spy.log) do print(line) end
+    print("=== HET DUMP === chup toan bo output console gui lai")
+    pcall(function() writefile("udum_spy_dump.txt", head .. "\n" .. txt) end)
+    pcall(function() if setclipboard then setclipboard(head .. "\n" .. txt) end end)
+    notify("Udum K307", "Dump xong: in console + copy clipboard + luu file. Gui console la du.", 7)
 end
 
 -- ============================== TARGETING ==============================
@@ -1852,7 +1892,7 @@ UI.build = function()
         local L, R = cols(tp.sf)
         local s1 = section(L, "Spy + Auto-Learn", 1)
         toggle(s1, "Bat Spy", "SpyEnabled", nil, 1)
-        btn(s1, "Dump Spy -> file", function() Spy.dump() end, 2)
+        btn(s1, "Dump Spy (console + clipboard + file)", function() Spy.dump() end, 2)
         label(s1, "Bat Spy roi danh tay 1 phat vao titan. Script se tu hoc remote tan cong + args.", 3, 44)
         local s2 = section(R, "Trang thai", 1)
         local learnedLbl = label(s2, "Remote da hoc: (chua co)", 1, 34)
@@ -1967,6 +2007,8 @@ RemoteCache.build()
 RemoteCache.watch()
 connectSpy()
 installHook()
+RemoteCache.onNew = hookRemoteFn
+Hook.rehook()
 Perf.apply()
 
 local lastSaveAt = 0
@@ -1989,6 +2031,8 @@ task.spawn(function()
                         extra = nd and (" (gian nhat " .. math.floor(nd) .. "m)") or " (khong thay titan)"
                     elseif State.Status == "NO REMOTE" then
                         extra = " (cache=" .. #RemoteCache.all .. ", learned=" .. (State.Learned and State.Learned.name or "khong") .. ")"
+                    elseif State.Status == "M1 MODE" then
+                        extra = " (OUT " .. Hook.outCount .. " | cache " .. #RemoteCache.all .. ")"
                     end
                     UI.hudLabel.Text = string.format("UDUM K307 | %s%s | Kills %d | KPM %.1f | Uptime %d phut",
                         State.Status, extra, State.RealKills, kpm(), mins)
@@ -2020,6 +2064,7 @@ task.spawn(function()
                 RemoteCache._lastBuild = os.time()
                 pcall(function() RemoteCache.build(true) end)
                 pcall(connectSpy)
+                if Hook.installed then Hook.rehook() end
             end
         end)
         task.wait(1)
