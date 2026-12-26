@@ -1,4 +1,4 @@
--- Udum - K307 | AOTR Kaitun Suite
+-- Udum - K307 | AOTR Kaitun Suite  [v2.079 - port tu DxZHub: roar-guard, spear-fire, targeting AOTR, hook POST; UI Udum giu nguyen]
 -- Full rewrite from v9.1: UI theo menu Vamp-style (2 cot, section, dropdown, topbar, HUD)
 -- Upgrades: Kill Feedback (dem kill that), Strategy Shift, AoE Farm, ArgJitter,
 -- SmoothApproach, AbnormalFirst, Anti-AFK that, Tab Power + HUD, AutoSave, RemoteCache refresh
@@ -554,7 +554,18 @@ local function hookSpyCall(remoteName, pack)
     elseif inWindow and n > 0 and n <= 8 then
         if not cur then
             -- Correlation: remote phat ngay sau khi ta swing -> u evidence remote tan cong
-            if matchesAny(remoteName,
+            -- v2.077: chap nhan ca remote ten la (AOTR dat ten kieu "R" / "Remote") neu args
+            -- co Model / Vector3 / CFrame -> dau hieu sat thuong manh hon ten
+            local strong = false
+            for i = 2, n do
+                local a = pack[i]
+                local ta = typeof(a)
+                if (ta == "Instance" and a:IsA("Model")) or ta == "Vector3" or ta == "CFrame" then
+                    strong = true
+                    break
+                end
+            end
+            if strong or matchesAny(remoteName,
                 { "attack", "slash", "hit", "swing", "damage", "cut", "skill", "stab", "strike", "blade", "nape" }) then
                 local args = {}
                 for i = 2, n do args[i - 1] = pack[i] end
@@ -695,10 +706,28 @@ Targeting.getTitans = function(force)
     if not force and now - Targeting.lastScan < 0.8 then return Targeting.cache end
     Targeting.lastScan = now
     local out = {}
-    local ok, desc = pcall(function() return workspace:GetDescendants() end)
-    if not ok then return out end
-    for _, m in ipairs(desc) do
-        if m:IsA("Model") and isTitanModel(m) then
+    -- v2.079 (port DxZHub): AOTR dat titan trong workspace.Titans - uutien quet folder nay,
+    -- chi fallback ve quet toan workspace khi khong tim thay (doi game khac).
+    local folder = workspace:FindFirstChild("Titans")
+    local scanList = folder and folder:GetChildren() or nil
+    if scanList then
+        for _, m in ipairs(scanList) do
+            if m:IsA("Model") and isTitanModel(m) then
+                local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                    or m:FindFirstChildWhichIsA("BasePart")
+                if hrp then
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local hp = hum and hum.Health or (m:GetAttribute("Health") or m:GetAttribute("HP") or 100)
+                    table.insert(out, { model = m, hrp = hrp, hum = hum, health = hp })
+                end
+            end
+        end
+    end
+    if #out == 0 then
+        local ok, desc = pcall(function() return workspace:GetDescendants() end)
+        if not ok then return out end
+        for _, m in ipairs(desc) do
+            if m:IsA("Model") and isTitanModel(m) then
             local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
                 or m:FindFirstChildWhichIsA("BasePart")
             if hrp then
@@ -707,12 +736,22 @@ Targeting.getTitans = function(force)
                 table.insert(out, { model = m, hrp = hrp, hum = hum, health = hp })
             end
         end
+        end
     end
     Targeting.cache = out
     return out
 end
 
 Targeting.napePos = function(model)
+    -- v2.079 (port DxZHub): uu tien phan Hitboxes.Hit.Nape THAT cua AOTR truoc,
+    -- roi moi fall ve tim kiem Nape/Neck cu (cho game khac).
+    local hb = model:FindFirstChild("Hitboxes")
+    local hit = hb and hb:FindFirstChild("Hit")
+    local realNape = hit and hit:FindFirstChild("Nape")
+    if realNape and realNape:IsA("BasePart") then
+        local back = realNape.CFrame.LookVector * -1
+        return realNape.Position + back * 0.9, realNape
+    end
     local nape = model:FindFirstChild("Nape", true) or model:FindFirstChild("Neck", true)
     if nape and nape:IsA("BasePart") then
         local back = nape.CFrame.LookVector * -1
@@ -791,6 +830,27 @@ end
 -- ============================== FORCE SWING (M1 fallback) ==============================
 local Swing = { last = 0, btn = nil }
 
+-- v2.077: AOTR khong nhan M1 qua VirtualInputManager. Tool phai duoc EQUIP truoc khi Activate,
+-- neu khong tool:Activate() tra true ma khong co packet nao roi khoi client.
+local function equipWeapon()
+    local ch = LP.Character
+    if not ch then return nil end
+    local t = ch:FindFirstChildOfClass("Tool")
+    if t then return t end
+    local bp = LP:FindFirstChildOfClass("Backpack")
+    if not bp then return nil end
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    if not hum then return nil end
+    for _, c in ipairs(bp:GetChildren()) do
+        if c:IsA("Tool") then
+            pcall(function() hum:EquipTool(c) end)
+            task.wait(0.12)
+            if c.Parent == ch then return c end
+        end
+    end
+    return nil
+end
+
 local function findM1Button()
     if Swing.btn and Swing.btn.Parent then return Swing.btn end
     local gui = LP:FindFirstChild("PlayerGui")
@@ -865,8 +925,296 @@ Swing.tap = function(nape)
     return done
 end
 
+-- ============================== AOTR DIRECT PROTOCOL (v2.079 - port logic tu DxZHub) ==============================
+-- Xac thuc tu nguon DxZHub Kaitun (khong con la suy dien): AOTR goi tan cong qua 2 remote
+-- ReplicatedStorage.Assets.Remotes: GET (RemoteFunction, doc data) va POST (RemoteEvent, hanh dong).
+-- Chuoi M1 dung cua game:
+--   POST:FireServer("Attacks", "Slash", true)
+--   POST:FireServer("Hitboxes", "Register", napePart, dmg, dur)
+--   POST:FireServer("Attacks", "Slash", false)
+-- Thu gui la phan Nape THAT (BasePart trong model.Hitboxes.Hit.Nape) thay vi toa do.
+local Proto = { get = nil, post = nil, ready = false, cycles = 0, hits = 0 }
+
+Proto.find = function()
+    if Proto.ready and Proto.post and Proto.post.Parent then return true end
+    local ok = pcall(function()
+        local RS = game:GetService("ReplicatedStorage")
+        local assets = RS:FindFirstChild("Assets") or RS:WaitForChild("Assets", 5)
+        local rem = assets and (assets:FindFirstChild("Remotes") or assets:WaitForChild("Remotes", 5))
+        if not rem then return end
+        Proto.get = rem:FindFirstChild("GET") or rem:WaitForChild("GET", 5)
+        Proto.post = rem:FindFirstChild("POST") or rem:WaitForChild("POST", 5)
+    end)
+    if ok and Proto.post then
+        if not Proto.ready then log(2, "AOTR protocol: tim thay Assets.Remotes.GET/POST") end
+        Proto.ready = true
+        return true
+    end
+    return false
+end
+
+Proto.napeParts = function(model)
+    local out = {}
+    if not model then return out end
+    local hb = model:FindFirstChild("Hitboxes")
+    local hit = hb and hb:FindFirstChild("Hit")
+    if not hit then return out end
+    local nape = hit:FindFirstChild("Nape")
+    if nape and nape:IsA("BasePart") and nape.Parent then out[#out + 1] = nape end
+    if #out == 0 then
+        for _, o in ipairs(hit:GetChildren()) do
+            if o:IsA("BasePart") and o.Parent then out[#out + 1] = o end
+            if #out >= 4 then break end
+        end
+    end
+    return out
+end
+
+Proto.registerHit = function(nape, dmgBase)
+    if not (Proto.post and nape and nape.Parent) then return false end
+    local ok = pcall(function()
+        Proto.post:FireServer("Hitboxes", "Register", nape,
+            (dmgBase or 200) + math.random() * 40, 0.25 + math.random() * 0.4)
+    end)
+    if ok then Proto.hits = Proto.hits + 1 end
+    return ok
+end
+
+Proto.attackCycle = function(napes, dmgBase)
+    if not Proto.find() or not napes or #napes == 0 then return 0 end
+    local ok0 = pcall(function() Proto.post:FireServer("Attacks", "Slash", true) end)
+    if not ok0 then return 0 end
+    task.wait(0.03)
+    local n = 0
+    for _, np in ipairs(napes) do
+        if Proto.registerHit(np, dmgBase) then n = n + 1 end
+    end
+    task.wait(0.12)
+    pcall(function() Proto.post:FireServer("Attacks", "Slash", false) end)
+    Proto.cycles = Proto.cycles + 1
+    return n
+end
+
+-- v2.079: Nap luoi cung qua GET:InvokeServer("Spears", "S_Fire", tostring(n)) - cong dung tu DxZHub.
+-- Dung khi game cho phep, hoac khi thiet lap targets (titan nho).
+Proto.fireSpear = function(idx)
+    if not Proto.find() or not Proto.get then return false end
+    local ok, res = pcall(function() return Proto.get:InvokeServer("Spears", "S_Fire", tostring(idx or 1)) end)
+    if not (ok and res == true) then
+        ok, res = pcall(function() return Proto.get:InvokeServer("Spears", "S_Fire", tostring(idx)) end)
+    end
+    if ok and res == true then Proto.spears = (Proto.spears or 0) + 1 end
+    return ok, res
+end
+
+-- ============================== ROAR GUARD (v2.079 - port tu DxZHub) ==============================
+-- Boss/shifter dang gam (Roar) thi chan tan cong vao boss. Titan con van bi cham binh thuong.
+local Roar = { sounds = {}, held = {}, roaring = false, bossRoaring = false }
+local SHIFTERS = { ["Eren"] = true, ["Eren Titan"] = true, ["Colossal"] = true,
+    ["Colossal Titan"] = true, ["Armored"] = true, ["Armored Titan"] = true,
+    ["Beast"] = true, ["Beast Titan"] = true, ["War Hammer"] = true,
+    ["Female Titan"] = true, ["Jaw"] = true, ["Cart"] = true, ["Attack Titan"] = true }
+
+Roar.isBossModel = function(m)
+    local n = (m.Name or ""):lower()
+    return SHIFTERS[m.Name] or m:GetAttribute("Shifter") ~= nil
+        or m:GetAttribute("Boss") == true or m:GetAttribute("IsBoss") == true
+        or n:find("colossal", 1, true) ~= nil
+end
+
+Roar.watch = function(boss)
+    -- Theo doi Sound trong model boss: Sound.IsPlaying = boss dang gam
+    local t = {}
+    pcall(function()
+        for _, d in ipairs(boss:GetDescendants()) do
+            if d:IsA("Sound") then table.insert(t, d) end
+        end
+    end)
+    return t
+end
+
+Roar.isRoaring = function(boss)
+    if not Roar.sounds[boss] then Roar.sounds[boss] = Roar.watch(boss) end
+    for _, s in ipairs(Roar.sounds[boss]) do
+        if s.Parent and s.IsPlaying then return true end
+    end
+    return false
+end
+
+Roar.hold = function(m, signal, now)
+    local st = Roar.held[m]
+    if signal then
+        if not st then Roar.held[m] = { since = now, done = false } end
+        return true
+    end
+    if not st then return false end
+    if now - st.since >= 3 then
+        st.done = true
+        return false
+    end
+    return true
+end
+
+Roar.tick = function()
+    local folder = workspace:FindFirstChild("Titans")
+    local hold = false
+    if folder then
+        for _, m in ipairs(folder:GetChildren()) do
+            if m:IsA("Model") then
+                local attr = m:GetAttribute("Attack") == "Roar"
+                if SHIFTERS[m.Name] or attr or Roar.held[m] then
+                    local signal = attr
+                    if SHIFTERS[m.Name] then
+                        local ok, r = pcall(Roar.isRoaring, m)
+                        signal = attr or (ok and r) or false
+                    end
+                    local okH, h = pcall(Roar.hold, m, signal, os.clock())
+                    if okH and h then hold = true end
+                    if not m.Parent then Roar.sounds[m] = nil end
+                end
+            end
+        end
+    end
+    for m in pairs(Roar.sounds) do
+        if not m.Parent then Roar.sounds[m] = nil end
+    end
+    for m in pairs(Roar.held) do
+        if not m.Parent then Roar.held[m] = nil end
+    end
+    Roar.bossRoaring = hold
+    local minion = false
+    if hold and folder then
+        for _, m in ipairs(folder:GetChildren()) do
+            local hum = m:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 and not Roar.isBossModel(m)
+                and not m:GetAttribute("Killed") and not m:GetAttribute("Dead") then
+                minion = true
+                break
+            end
+        end
+    end
+    local now = hold and not minion
+    if now ~= Roar.roaring then Roar.roaring = now end
+end
+
+-- v2.079: Hook POST.FireServer - do packet that + guard roar (port tu DxZHub FireServer wrapper).
+-- DxZHub chan packet tan cong khi boss dang gam; Udum lam tuong tu va dem cycles/hits that.
+local PostHook = { wrapped = false, count = 0, blocked = 0 }
+
+PostHook.install = function()
+    if PostHook.wrapped or not Proto.find() or not Proto.post then return false end
+    local raw = Proto.post
+    local ok = pcall(function()
+        local wrapped = setmetatable({
+            OnClientEvent = raw.OnClientEvent,
+            FireServer = function(_, a, b, c, ...)
+                PostHook.count = PostHook.count + 1
+                if Roar.roaring and ((a == "Attacks" and b == "Slash" and c == true)
+                    or (a == "Hitboxes" and b == "Register")
+                    or (a == "Spears" and b == "S_Explode")) then
+                    PostHook.blocked = PostHook.blocked + 1
+                    return
+                end
+                if Roar.bossRoaring and a == "Hitboxes" and b == "Register" and Roar.onBoss(c) then
+                    PostHook.blocked = PostHook.blocked + 1
+                    return
+                end
+                return raw:FireServer(a, b, c, ...)
+            end,
+        }, { __index = raw })
+        Proto.post = wrapped
+        PostHook.wrapped = true
+    end)
+    return ok
+end
+
+-- Tra ve boss cha cua 1 part (walk up den folder Titans)
+PostHook.onBoss = function(part)
+    local folder = workspace:FindFirstChild("Titans")
+    local cur = part
+    while cur and cur.Parent ~= folder do cur = cur.Parent end
+    return cur ~= nil and Roar.isBossModel(cur)
+end
+
+-- ============================== REAL INPUT ENGINE (v2.076) ==============================
+-- Goc re cua loi "Kills 0 / KPM 0.0": (1) M1 qua VirtualInputManager khong tao packet
+-- that o nhieu executor -> server khong nhan sat thuong; (2) KillTrack chi duoc ghi khi
+-- remote FireServer thanh cong, nen moi kill bang duong M1 deu vo hinh voi bo dem.
+-- Giai: thang 4 muc remote -> Tool:Activate -> CAS callback replay -> VIM click,
+-- va ghi KillTrack o MOI muc.
+local RealInput = { binds = {}, installed = false, path = "-", lastUse = "-", attempts = 0 }
+local CAS = game:GetService("ContextActionService")
+local UIS = game:GetService("UserInputService")
+
+local function synthInput(x, y)
+    local o
+    if not pcall(function() o = Instance.new("InputObject") end) or not o then return nil end
+    pcall(function()
+        o.UserInputType = Enum.UserInputType.MouseButton1
+        o.UserInputState = Enum.UserInputState.Begin
+        o.Position = Vector3.new(x or 0, y or 0, 0)
+        o.Delta = Vector3.new(0, 0, 0)
+        o.KeyCode = Enum.KeyCode.Unknown
+    end)
+    return o
+end
+
+RealInput.install = function()
+    if RealInput.installed then return end
+    if not hookmetamethod or not getnamecallmethod then return end
+    local prev
+    local ok = pcall(function()
+        prev = hookmetamethod(game, "__namecall", function(self, ...)
+            local m = getnamecallmethod()
+            if self == CAS and (m == "BindAction" or m == "BindActionAtPriority") then
+                local a = { ... }
+                if type(a[1]) == "string" and type(a[2]) == "function" then
+                    RealInput.binds[a[1]] = a[2]
+                end
+            end
+            if prev then return prev(self, ...) end
+        end)
+    end)
+    if not ok or not prev then return end
+    RealInput.installed = true
+    log(2, "RealInput hook on, CAS binds se duoc thu lai")
+end
+
+RealInput.act = {
+    tool = function()
+        -- v2.077: tu equip vu khi tu Backpack (truoc day chi tim Tool da equip -> fail im lang)
+        local tool = equipWeapon()
+        if not tool then return false end
+        if not pcall(function() tool:Activate() end) then return false end
+        -- Activate thanh cong KHONG dong nghia da gui packet: Farm.m1 doi chieu Hook.outCount
+        return true
+    end,
+    cas = function(x, y)
+        if not RealInput.installed then RealInput.install() end
+        local inp = synthInput(x, y)
+        if not inp then return false end
+        local n = 0
+        for name, fn in pairs(RealInput.binds) do
+            pcall(fn, name, Enum.UserInputState.Begin, inp)
+            pcall(fn, name, Enum.UserInputState.End, inp)
+            n = n + 1
+        end
+        return n > 0
+    end,
+    vim = function(x, y, nape)
+        return Swing.tap(nape)
+    end,
+}
+
 -- ============================== FARM ==============================
 local Farm = {}
+
+Farm.track = function(model)
+    if not model or not model.Parent then return end
+    if not State.KillTrack[model] then
+        State.KillTrack[model] = { hp = getHP(model), t = os.clock() }
+    end
+end
 
 local function attackTemplate()
     if State.Learned and State.Learned.name then return State.Learned end
@@ -905,6 +1253,62 @@ Farm.findAttackRemote = function()
     return nil
 end
 
+Farm.m1 = function(target, nape)
+    State.Status = "M1 " .. tostring(RealInput.lastUse)
+    local cam = workspace.CurrentCamera
+    local x, y = 0, 0
+    if cam then
+        if CFG.M1Aim and nape then
+            pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, nape) end)
+        end
+        local vp = cam.ViewportSize
+        x, y = vp.X / 2, vp.Y / 2
+        if nape then
+            local ok2, sp = pcall(function() return cam:WorldToViewportPoint(nape) end)
+            if ok2 and sp and sp.Z > 0 then
+                x = clamp(sp.X, 40, vp.X - 40)
+                y = clamp(sp.Y, 60, vp.Y - 60)
+            end
+        end
+    end
+    local order = { "tool", "cas", "vim" }
+    if RealInput.path == "cas" then order = { "cas", "tool", "vim" }
+    elseif RealInput.path == "vim" then order = { "vim", "tool", "cas" } end
+    -- v2.077: mo cua so tuong quan cho MOI duong (truoc day chi Swing.tap mo -> Spy khong bao gio hoc)
+    State.SwingAt = os.clock()
+    local sent, used = false, "-"
+    local before = Hook.outCount
+    for _, name in ipairs(order) do
+        local fn = RealInput.act[name]
+        if fn then
+            if pcall(fn, x, y, nape) then
+                used = name
+                task.wait(0.06) -- packet cua script game roi ra sau 1-2 frame
+                if Hook.outCount > before then
+                    sent = true
+                    break
+                end
+            end
+        end
+    end
+    if Hook.outCount > before then sent = true end
+    -- v2.078: khi M1 that da di (outCount tang), ghi hit ngay qua POST de sat thuong duoc tinh
+    if sent then
+        local parts = Proto.napeParts(target and target.model)
+        if #parts > 0 then
+            Proto.attackCycle(parts)
+            State.Status = "M1+PROTO"
+        end
+    end
+    if sent then
+        RealInput.lastUse = used
+        RealInput.path = used
+    end
+    RealInput.attempts = RealInput.attempts + 1
+    Farm.track(target and target.model)
+    return sent
+end
+
 Farm.fire = function(target, strat)
     if not target or not target.model or not target.model.Parent then return false end
     strat = strat or 1
@@ -925,9 +1329,14 @@ Farm.fire = function(target, strat)
     end
     local r = Farm.findAttackRemote()
     if not r then
-        State.Status = "M1 MODE"
-        Swing.tap(nape) -- input that: game tu tinh sat thuong, Spy van hoc remote theo
-        return false
+        -- v2.078: cong khai GET/POST da biet truoc -> dung protocol truc tiep thay cho M1 moi
+        local parts = Proto.napeParts(target.model)
+        if #parts > 0 and Proto.attackCycle(parts) > 0 then
+            State.Status = "PROTO"
+            State.KillTrack[target.model] = { hp = getHP(target.model), t = os.clock() }
+            return true
+        end
+        return Farm.m1(target, nape)
     end
     local ok, err = fireRemote(r, args)
     if not ok then
@@ -956,7 +1365,7 @@ Farm.attack = function(target)
         if i < hits then task.wait(gap) end
     end
     if fired == 0 then
-        pcall(function() Swing.tap(Targeting.napePos(target.model)) end)
+        pcall(Farm.m1, target, Targeting.napePos(target.model))
     end
     if fired > 0 then
         State.Status = "FARMING"
@@ -1000,6 +1409,18 @@ Farm.confirmKills = function()
 end
 
 Farm.tick = function()
+    -- v2.077: theo doi HP titan trong tam ngan -> kill van duoc dem du farm bang duong nao
+    do
+        local myHRP0 = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+        if myHRP0 and CFG.FarmEnabled then
+            for _, e in ipairs(Targeting.getTitans()) do
+                if e.hrp and e.hrp.Parent
+                    and (e.hrp.Position - myHRP0.Position).Magnitude <= (CFG.FarmGap or 6) + 40 then
+                    Farm.track(e.model)
+                end
+            end
+        end
+    end
     Farm.confirmKills()
     if State.Busy then return end
     if not CFG.FarmEnabled then State.Status = "IDLE" return end
@@ -2034,8 +2455,9 @@ task.spawn(function()
                     elseif State.Status == "M1 MODE" then
                         extra = " (OUT " .. Hook.outCount .. " | cache " .. #RemoteCache.all .. ")"
                     end
-                    UI.hudLabel.Text = string.format("UDUM K307 | %s%s | Kills %d | KPM %.1f | Uptime %d phut",
-                        State.Status, extra, State.RealKills, kpm(), mins)
+                    UI.hudLabel.Text = string.format(
+                        "UDUM K307 | %s%s | Kills %d | KPM %.1f | Pk %d | Uptime %d phut",
+                        State.Status, extra, State.RealKills, kpm(), Hook.outCount, mins)
                 else
                     UI.hudLabel.Visible = false
                 end
