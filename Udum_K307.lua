@@ -1,4 +1,4 @@
--- Udum - K307 | AOTR Kaitun Suite  [v2.079 - port tu DxZHub: roar-guard, spear-fire, targeting AOTR, hook POST; UI Udum giu nguyen]
+-- Udum - K307 | AOTR Kaitun Suite  [v2.081 - DxZ core port: Slash/Register + Crate + Blades + Planner; UI Udum giu nguyen]
 -- Full rewrite from v9.1: UI theo menu Vamp-style (2 cot, section, dropdown, topbar, HUD)
 -- Upgrades: Kill Feedback (dem kill that), Strategy Shift, AoE Farm, ArgJitter,
 -- SmoothApproach, AbnormalFirst, Anti-AFK that, Tab Power + HUD, AutoSave, RemoteCache refresh
@@ -64,6 +64,18 @@ local Defaults = {
     ESPHealth = true,
     ESPDistance = true,
     ESPColor = "Red",
+    -- DxZ Suite
+    DzMissions = false, DzMName = "Trost", DzMType = "Missions", DzMDiff = "Normal", DzMObj = "Colossal Titan",
+    DzHQUpgrades = false, DzHQKinds = "Gas,Blades", DzHQHold = 2.5, DzHQEvery = 45,
+    DzAutoEquipSkill = false, DzSkillPick = "Red Flare", DzEquipEvery = 60,
+    DzSpearVolley = false, DzSpearCount = 4, DzSpearEvery = 8, DzSpearMaxDist = 250,
+    DzImpactGrab = false, DzImpactNotify = true,
+    DzAutoSelect = false, DzSlot = 1, DzAutoLobby = false,
+    DzAutoWaves = false, DzAutoBlessing = false, DzAutoTowers = false,
+    DzAutoSkills = false, DzSkillName = "Red Flare",
+    DzAutoPrestige = false, DzPresBoost = "Luck",
+    DzAutoInjury = false, DzInjuryPart = "Head",
+    DzAutoRoll = false, DzRollKind = "table",
     -- Kaitun
     KaitunEnabled = false,
     KAutoRoll = false,
@@ -106,6 +118,16 @@ local Defaults = {
     WebhookOnThreat = true,
     WebhookHeartbeat = 0,
     WebhookRateMin = 1,
+    -- DxZ core port (v2.080)
+    TopSlash = true,
+    PullSpeed = 80,
+    AutoCrate = true,
+    AutoReloadBlades = true,
+    RegisterCap = 2,
+    RegisterDmgMin = 200,
+    RegisterDmgMax = 240,
+    RegisterDurMin = 0.25,
+    RegisterDurMax = 0.65,
     MenuKey = "RightControl",
 }
 for k, v in pairs(Defaults) do
@@ -1206,7 +1228,526 @@ RealInput.act = {
     end,
 }
 
+-- ============================== DXZ CORE PORT (v2.080 - logic port tu DxZHub Kaitun) ==============================
+-- Port nguyen lop giao thuc AOTR tu p3.txt (DxZHub Kaitun), tap hop lai vao kien truc Udum:
+--   1) Chuoi tan cong: POST "Attacks","Slash",true -> POST "Hitboxes","Register",NapePart,dmg,dur -> POST "Attacks","Slash",false
+--   2) Reload kiem: GET "Blades","Reload" (true = OK) -> fail thi giup R qua VIM nhu DxZ
+--   3) Crate: workspace.Waves.Crates.Crate_<ten> ; Occupied nil + Active true ; grab = dung tren crate (+4) -> wait 0.15 -> GET "Equipment","Crate"
+--   4) Planner lobby: chon mission theo quest con thieu (Utgard/Giant Forest/Outskirts)
+--   5) Top Slash: keo nape titan ve nguoi bang AssemblyLinearVelocity roi ban Register
+local LP = game:GetService("Players").LocalPlayer
+local DxZ = { TIERS = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythical", "Divine" },
+    GOALS = { Towers = 3, ["Retrieve Missing Supplies"] = 2, ["Defend Missing Supplies"] = 2,
+        ["Ice Burst Stones"] = 2, Escort = 2 }, done = nil }
+
+DxZ.ready = function()
+    return Proto and Proto.post and Proto.post.Parent ~= nil
+end
+
+DxZ.napeParts = function(model)
+    local hb = model and model:FindFirstChild("Hitboxes")
+    local hit = hb and hb:FindFirstChild("Hit")
+    if not hit then return {} end
+    local out = {}
+    local nape = hit:FindFirstChild("Nape")
+    if nape then
+        out[1] = nape
+    else
+        -- boss: tat ca BasePart trong Hit deu la diem sat thuong hop le (toi da 4)
+        for _, p in ipairs(hit:GetChildren()) do
+            if p:IsA("BasePart") then
+                out[#out + 1] = p
+                if #out >= 4 then break end
+            end
+        end
+    end
+    return out
+end
+
+DxZ.registerHit = function(part)
+    if not (part and DxZ.ready()) then return false end
+    return pcall(Proto.post.FireServer, Proto.post, "Hitboxes", "Register", part,
+        200 + math.random() * 40, 0.25 + math.random() * 0.4)
+end
+
+DxZ.cycle = function(model)
+    if not DxZ.ready() then return 0 end
+    local parts = DxZ.napeParts(model)
+    if #parts == 0 then return 0 end
+    local n = 0
+    pcall(function() Proto.post:FireServer("Attacks", "Slash", true) end)
+    local cap = CFG.RegisterCap or 2
+    for _, p in ipairs(parts) do
+        if DxZ.registerHit(p) then n = n + 1 end
+        if n >= cap then break end
+    end
+    pcall(function() Proto.post:FireServer("Attacks", "Slash", false) end)
+    if n > 0 then
+        Hook.outCount = (Hook.outCount or 0) + n
+        RealInput.path = "DXZ"
+        RealInput.lastUse = "DXZ"
+    end
+    return n
+end
+
+DxZ.reloadBlades = function()
+    if not DxZ.ready() then return false end
+    local ok = false
+    pcall(function() ok = Proto.get:InvokeServer("Blades", "Reload") == true end)
+    if ok then
+        RealInput.path = "DXZ-RELOAD"
+        return true
+    end
+    -- remote khong duoc -> lui ve giup R nhu DxZ lam
+    pcall(function()
+        local vim = game:GetService("VirtualInputManager")
+        vim:SendKeyEvent(true, Enum.KeyCode.R, false, game)
+        task.wait(0.1)
+        vim:SendKeyEvent(false, Enum.KeyCode.R, false, game)
+    end)
+    return false
+end
+
+DxZ.autoReload = function()
+    if not CFG.AutoReloadBlades then return end
+    if os.clock() - (DxZ._lastReload or 0) < 10 then return end
+    DxZ._lastReload = os.clock()
+    -- chi reload khi dang roi (khong co target) de khong tri hoan farm
+    local _, nd = Targeting.nearestInfo()
+    if nd and nd < (CFG.FarmRange or 500) then return end
+    State.ReloadBusy = true
+    local ok = DxZ.reloadBlades()
+    task.wait(0.3)
+    State.ReloadBusy = nil
+end
+
+DxZ.pull = function(model)
+    if not CFG.TopSlash then return end
+    local parts = DxZ.napeParts(model)
+    local p = parts[1]
+    if not p then return end
+    local ch = LP.Character
+    local root = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    local d = root.Position - p.Position
+    local dist = d.Magnitude
+    if dist < 6 or dist > (CFG.FarmRange or 500) then return end
+    pcall(function()
+        p.AssemblyLinearVelocity = d.Unit * (CFG.PullSpeed or 80)
+    end)
+end
+
+DxZ.halted = function()
+    return (Roar and Roar.hold) or State.CrateBusy or State.ReloadBusy or false
+end
+
+-- Crate: quet theo dung cau truc Waves.Crates.Crate_<ten>
+local Crate = { done = nil, busy = false }
+Crate.scan = function()
+    local w = workspace:FindFirstChild("Waves")
+    local f = w and w:FindFirstChild("Crates")
+    local c = f and f:FindFirstChild("Crate_" .. tostring(LP.Name))
+    if not c or c == Crate.done then return nil, nil end
+    local part = c:FindFirstChild("Hitbox") or c:FindFirstChild("Box")
+    if not (part and part:IsA("BasePart")) then
+        part = c:IsA("BasePart") and c or c:FindFirstChildWhichIsA("BasePart", true)
+    end
+    if not part then return nil, nil end
+    local occObj = c:FindFirstChild("Occupied")
+    local occ = occObj and occObj.Value or c:GetAttribute("Occupied")
+    if occ ~= nil and occ ~= false then return nil, nil end -- nguoi khac dang nhat
+    local actObj = c:FindFirstChild("Active")
+    local act = actObj and actObj.Value or c:GetAttribute("Active")
+    if act == false then return nil, nil end
+    return c, part
+end
+
+Crate.grab = function(c, part)
+    if Crate.busy then return false end
+    Crate.busy = true
+    State.CrateBusy = true
+    local ok = false
+    pcall(function()
+        local ch = LP.Character
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        local pos = part.Position
+        ch:PivotTo(CFrame.new(pos + Vector3.new(0, 4, 0)))
+        task.wait(0.15)
+        if Proto.get then ok = Proto.get:InvokeServer("Equipment", "Crate") ~= nil end
+    end)
+    if ok then
+        Crate.done = c
+        Hook.outCount = (Hook.outCount or 0) + 1
+        RealInput.path = "DXZ-CRATE"
+    end
+    State.CrateBusy = false
+    Crate.busy = false
+    return ok
+end
+
+Crate.tick = function()
+    if not CFG.AutoCrate then return end
+    if DxZ.halted() then return end
+    if game.PlaceId ~= nil and workspace:FindFirstChild("Waves") == nil then return end
+    local c, part = Crate.scan()
+    if c and part then Crate.grab(c, part) end
+end
+
+-- Planner lobby: chon mission theo quest con thieu (port planFor cua DxZ)
+DxZ.planFor = function(cur)
+    local function need(tag)
+        return ((cur and cur[tag]) or 0) < (DxZ.GOALS[tag] or 0)
+    end
+    if need("Towers") then
+        return { map = "Utgard", obj = "Skirmish" }
+    end
+    if need("Retrieve Missing Supplies") or need("Defend Missing Supplies") then
+        return { map = "Giant Forest", obj = "Skirmish", mods = { Simple = true, Boring = true } }
+    end
+    if need("Ice Burst Stones") then
+        return { map = "Outskirts", obj = "Skirmish", mods = { Simple = true, Boring = true } }
+    end
+    if need("Escort") then
+        return { map = "Outskirts", obj = "Escort", mods = { Simple = true, Boring = true } }
+    end
+    -- het quest uu tien -> Skirmish Outskirts mac dinh nhu DxZ
+    return { map = "Outskirts", obj = "Skirmish", mods = { Simple = true, Boring = true } }
+end
+
 -- ============================== FARM ==============================
+-- ==================== DxZ SUITE v2.081 (port toan bo logic tu p3, UI Udum giu nguyen) ====================
+local Dz = {
+    cool = {},
+    every = { Waves = 4, Blessing = 20, Towers = 25, Skills = 30, Prestige = 90, Injury = 8, Roll = 4, Missions = 8, Lobby = 30, Select = 20 },
+    mRetries = 0, mBusy = false,
+}
+local DZ_LOBBY_PLACE = 14916516914
+local DZ_SKILL_IDS = {
+    ["Regen VI"] = { "89", "88", "87", "86", "85", "84", "83", "82", "81", "80", "79", "78", "77", "76", "75", "154", "73", "72", "71", "70" },
+    ["Injury III"] = { "98", "97", "96", "95", "94", "93", "92", "91", "90", "80", "79", "78", "77", "76", "75", "154", "73", "72", "71", "70" },
+    ["Damage V"] = { "149", "148", "147", "146", "145", "144", "143", "142", "141", "140", "139", "138", "125", "124", "123", "122", "121", "120", "119", "118", "117", "116", "115", "114", "113" },
+    ["Crit Damage V"] = { "137", "136", "135", "134", "133", "132", "131", "130", "129", "128", "127", "126", "125", "124", "123", "122", "121", "120", "119", "118", "117", "116", "115", "114", "113" },
+    ["Tank VIII"] = { "69", "68", "67", "66", "65", "64", "63", "62", "61", "60", "151", "58", "45", "44", "43", "42", "41", "150", "39", "38" },
+    ["Health XI"] = { "57", "56", "55", "54", "53", "52", "51", "50", "49", "48", "47", "46", "45", "44", "43", "42", "41", "150", "39", "38" },
+}
+
+local function dzRemotes()
+    if Dz._g and Dz._g.Parent then return Dz._g, Dz._p end
+    local ok, g, p = pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        local a = rs:FindFirstChild("Assets") or rs:WaitForChild("Assets", 5)
+        if not a then return nil, nil end
+        local m = a:FindFirstChild("Remotes") or a:WaitForChild("Remotes", 5)
+        if not m then return nil, nil end
+        return m:FindFirstChild("GET") or m:WaitForChild("GET", 5), m:FindFirstChild("POST") or m:WaitForChild("POST", 5)
+    end)
+    if ok then Dz._g, Dz._p = g, p end
+    return Dz._g, Dz._p
+end
+
+local function dzGet(...)
+    local g = dzRemotes()
+    if not g then return nil end
+    local ok, res = pcall(function(a, ...) return a:InvokeServer(...) end, g)
+    if ok then return res end
+    return nil
+end
+
+local function dzPost(...)
+    local _, p = dzRemotes()
+    if not p then return false end
+    return pcall(function(ev, ...) ev:FireServer(...) end, p)
+end
+
+local function dzDue(key)
+    local t = os.clock()
+    if t - (Dz.cool[key] or 0) < (Dz.every[key] or 10) then return false end
+    Dz.cool[key] = t
+    return true
+end
+
+local function dzLobby()
+    if DZ_LOBBY_PLACE then return game.PlaceId == DZ_LOBBY_PLACE end
+    return not workspace:FindFirstChild("Waves") and not workspace:FindFirstChild("Titans")
+end
+
+Dz.waves = function()
+    if not CFG.DzAutoWaves or not dzDue("Waves") then return end
+    if workspace:FindFirstChild("Waves") then dzPost("Waves", "Update") end
+end
+
+Dz.blessing = function()
+    if not CFG.DzAutoBlessing or not dzDue("Blessing") then return end
+    if not workspace:FindFirstChild("Waves") then return end
+    dzGet("Waves", "Blessing", "Spin")
+end
+
+Dz.towers = function()
+    if not CFG.DzAutoTowers or not dzDue("Towers") then return end
+    if not workspace:FindFirstChild("Waves") then return end
+    dzPost("Quests", "Update_Spear_Towers", true)
+    task.delay(0.4, function() pcall(function() dzPost("Quests", "Update_Spear_Towers") end) end)
+end
+
+Dz.skills = function()
+    if not CFG.DzAutoSkills or not dzDue("Skills") then return end
+    if not dzLobby() then return end
+    local ids = DZ_SKILL_IDS[CFG.DzSkillName]
+    if not ids then return end
+    dzGet("S_Equipment", "Skill_State", 1, ids[1])
+end
+
+Dz.prestige = function()
+    if not CFG.DzAutoPrestige or not dzDue("Prestige") then return end
+    if not dzLobby() then return end
+    local boost = ({ Luck = "1", EXP = "2", Gold = "3" })[CFG.DzPresBoost] or "1"
+    dzGet("S_Equipment", "Prestige", { Boosts = boost })
+end
+
+Dz.injury = function()
+    if not CFG.DzAutoInjury or not dzDue("Injury") then return end
+    if not dzLobby() then return end
+    if not CFG.DzInjuryPart or CFG.DzInjuryPart == "" then return end
+    dzGet("S_Equipment", "Injury", CFG.DzInjuryPart)
+end
+
+Dz.roll = function()
+    if not CFG.DzAutoRoll or not dzDue("Roll") then return end
+    if not dzLobby() then return end
+    dzGet("Family", "Roll", CFG.DzRollKind)
+end
+
+-- ==== DxZ HQ upgrade (port tu p3): tele den hitbox Waves/Zones/Upgrade, giu CFrame + firetouchinterest, sau do GET("Waves","Upgrade",{kind}) ====
+Dz.hq = function()
+    if not CFG.DzHQUpgrades or Dz.hqBusy then return end
+    if not dzDue("HQ") then return end
+    if dzLobby() then return end -- chi co nghia trong tran
+    local kinds = {}
+    for kind in string.gmatch(tostring(CFG.DzHQKinds or ""), "[^,]+") do
+        kind = kind:gsub("^%s+", ""):gsub("%s+$", "")
+        if kind ~= "" then table.insert(kinds, kind) end
+    end
+    if #kinds == 0 then return end
+    Dz.hqBusy = true
+    task.spawn(function()
+        pcall(function()
+            local zones = workspace:FindFirstChild("Waves")
+            zones = zones and zones:FindFirstChild("Zones")
+            local zone = zones and zones:FindFirstChild("Upgrade")
+            local hb = zone and (zone:FindFirstChild("Hitbox") or zone:FindFirstChildWhichIsA("BasePart"))
+            if not hb then return end
+            local char = LP.Character
+            local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart"))
+            if not hrp then return end
+            local startCF = hrp.CFrame
+            local function inside()
+                for _ = 1, 8 do
+                    hrp.CFrame = hb.CFrame + Vector3.new(0, 3, 0)
+                    if firetouchinterest then pcall(firetouchinterest, hrp, hb, 0) end
+                    task.wait(0.05)
+                end
+            end
+            for _, kind in ipairs(kinds) do
+                local node = workspace:FindFirstChild("Waves")
+                node = node and node:FindFirstChild("Upgrades")
+                node = node and node:FindFirstChild(kind)
+                local cost = node and tonumber(node:GetAttribute("Cost")) or nil
+                local ok, res = pcall(function() return dzGet("Waves", "Upgrade", { kind }) end)
+                if ok and res == false then
+                    if CFG.WebhookEnabled then pcall(Webhook.send, "HQ Upgrade", kind .. " bi tu choi" .. (cost and (" (cost " .. cost .. ")") or ""), 0xE67E22) end
+                end
+                task.wait(0.3)
+            end
+            inside()
+            task.wait(tonumber(CFG.DzHQHold) or 2.5)
+            hrp.CFrame = startCF
+        end)
+        Dz.hqBusy = false
+    end)
+end
+
+-- ==== DxZ upgrade loop (port tu p3): lap mua lien tuc theo plan khi con tien ====
+Dz.upgrade = function()
+    if not CFG.DzHQUpgrades then return end
+    if dzLobby() then return end
+    if (Dz.cool.Upgrade or 0) > os.clock() then return end
+    Dz.cool.Upgrade = os.clock() + (tonumber(CFG.DzHQEvery) or 45)
+    local kinds = {}
+    for kind in string.gmatch(tostring(CFG.DzHQKinds or ""), "[^,]+") do
+        kind = kind:gsub("^%s+", ""):gsub("%s+$", "")
+        if kind ~= "" then table.insert(kinds, kind) end
+    end
+    task.spawn(function()
+        pcall(function()
+            for _, kind in ipairs(kinds) do
+                local ok, res = pcall(function() return dzGet("Waves", "Upgrade", { kind }) end)
+                if ok and res == false then break end -- het tien / tu choi, dung loop
+                task.wait(0.25)
+            end
+        end)
+    end)
+end
+
+-- ==== DxZ auto equip skill vao hotbar (port tu p3): GET("S_Equipment","Skill_State", slot, id) ====
+Dz.equip = function()
+    if not CFG.DzAutoEquipSkill or not dzDue("Equip") then return end
+    if not dzLobby() then return end
+    local id = DZ_SKILL_IDS[CFG.DzSkillPick]
+    if not id or #id == 0 then return end
+    task.spawn(function()
+        pcall(function()
+            -- doc hotbar hien tai tu Functions/Settings/Get -> Slots[Current_Slot].Skills
+            local hb = nil
+            local ok, res = pcall(function() return dzGet("Functions", "Settings", "Get") end)
+            if ok and type(res) == "table" then
+                local slots = res.Slots or {}
+                local cur = slots[res.Current_Slot or LP:GetAttribute("Slot") or 1]
+                hb = cur and cur.Skills or nil
+            end
+            local tried, placed = {}, nil
+            local order = { 4, 5, 2, 3, 1 }
+            for _, slot in ipairs(order) do
+                if hb and hb[slot] == id[1] then placed = slot break end
+                if not hb or not hb[slot] then
+                    tried[slot] = true
+                    local ok, r, r2 = pcall(function() return dzGet("S_Equipment", "Skill_State", slot, id[1]) end)
+                    local good = ok and (r == true or type(r) == "table" or type(r2) == "table")
+                    if good then placed = slot break end
+                    task.wait(0.35)
+                end
+            end
+            if placed and CFG.WebhookEnabled then pcall(Webhook.send, "Skill", "Trang bi " .. (CFG.DzSkillPick or "?") .. " vao slot " .. placed, 0x2ECC71) end
+        end)
+    end)
+end
+
+-- ==== DxZ spear volley (port tu p3): GET("Spears","S_Fire",idx) -> POST("Spears","S_Explode", pos, arg) xN -> POST("Spears","Reset") ====
+Dz.spear = function()
+    if not CFG.DzSpearVolley or Dz.spearBusy then return end
+    if (Dz.cool.Spear or 0) > os.clock() then return end
+    if dzLobby() then return end
+    if Roar.isRoaring then
+        local okR, roar = pcall(Roar.isRoaring)
+        if okR and roar then Dz.cool.Spear = os.clock() + 2 return end
+    end
+    local n = math.max(1, math.min(tonumber(CFG.DzSpearCount) or 4, 8))
+    local positions = {}
+    local okP = pcall(function()
+        local okF, fn = pcall(function() return Targeting.napePos end)
+        for _, t in ipairs(Targeting.getTitans and Targeting.getTitans() or {}) do
+            local np = Targeting.napePos and Targeting.napePos(t) or nil
+            if np then table.insert(positions, np) end
+        end
+    end)
+    if not okP or #positions == 0 then return end
+    local myChar = LP.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if myHRP then
+        local filtered = {}
+        local maxD = tonumber(CFG.DzSpearMaxDist) or 250
+        for _, pos in ipairs(positions) do
+            if (pos - myHRP.Position).Magnitude <= maxD then table.insert(filtered, pos) end
+        end
+        positions = filtered
+    end
+    if #positions == 0 then return end
+    Dz.spearBusy = true
+    task.spawn(function()
+        pcall(function()
+            local idx = 1
+            local ok, res = pcall(function() return dzGet("Spears", "S_Fire", tostring(idx)) end)
+            if not (ok and res == true) then
+                ok, res = pcall(function() return dzGet("Spears", "S_Fire", tostring(n)) end)
+            end
+            if ok and res == true then
+                task.wait(0.03)
+                for i = 1, n do
+                    dzPost("Spears", "S_Explode", positions[((i - 1) % #positions) + 1], tostring(n))
+                end
+                dzPost("Spears", "Reset")
+                Dz.cool.Spear = os.clock() + (tonumber(CFG.DzSpearEvery) or 8)
+                if CFG.WebhookEnabled then pcall(Webhook.send, "Spear", "Volley " .. n .. " qua " .. #positions .. " nape", 0x3498DB) end
+            else
+                Dz.cool.Spear = os.clock() + 5
+            end
+        end)
+        Dz.spearBusy = false
+    end)
+end
+
+-- ==== DxZ Impact grab (port tu p3): KHONG ban remote — hook POST.OnClientEvent("Skills","Impact",obj), tele den obj.Position ====
+Dz.impactInit = function()
+    if Dz._impactHook then return end
+    Dz._impactHook = true
+    task.spawn(function()
+        pcall(function()
+            local _, p = dzRemotes()
+            if not p then return end
+            p.OnClientEvent:Connect(function(cat, name, obj)
+                if cat ~= "Skills" or name ~= "Impact" or not obj then return end
+                local pos = nil
+                if typeof(obj) == "Vector3" then pos = obj
+                elseif typeof(obj) == "Instance" and obj:IsA("BasePart") then pos = obj.Position
+                elseif type(obj) == "table" and obj.Position then pos = obj.Position end
+                if not pos then return end
+                if CFG.DzImpactNotify and CFG.WebhookEnabled then pcall(Webhook.send, "Impact", "Phat hien Impact tai " .. tostring(pos), 0x9B59B6) end
+                if not CFG.DzImpactGrab then return end
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp then hrp.CFrame = CFrame.new(pos + Vector3.new(0, 6, 0)) end
+            end)
+        end)
+    end)
+end
+
+Dz.lobby = function()
+    if not CFG.DzAutoLobby or not dzDue("Lobby") then return end
+    if dzLobby() then return end
+    dzGet("Functions", "Teleport", "Lobby")
+end
+
+Dz.selectSlot = function()
+    if not CFG.DzAutoSelect or not dzDue("Select") then return end
+    if LP:GetAttribute("Slot") then return end
+    dzGet("Functions", "Select", tonumber(CFG.DzSlot) or 1)
+end
+
+Dz.missions = function()
+    if not CFG.DzMissions or Dz.mBusy then return end
+    if not dzLobby() then Dz.mRetries = 0 return end
+    if not dzDue("Missions") then return end
+    Dz.mBusy = true
+    task.spawn(function()
+        pcall(function()
+            local res = dzGet("S_Missions", "Create", {
+                Difficulty = tostring(CFG.DzMDiff or "Normal"),
+                Type = tostring(CFG.DzMType or "Missions"),
+                Name = tostring(CFG.DzMName or "Trost"),
+                Objective = tostring(CFG.DzMObj or "Colossal Titan"),
+            })
+            if res == nil then
+                Dz.mRetries = math.min(Dz.mRetries + 1, 5)
+                return
+            end
+            Dz.mRetries = 0
+            task.wait(1)
+            if dzLobby() then dzGet("S_Missions", "Start") end
+        end)
+        Dz.mBusy = false
+        if Dz.mRetries > 0 then
+            Dz.cool.Missions = os.clock() + math.min(Dz.mRetries * 2, 20)
+        end
+    end)
+end
+
+Dz.tick = function()
+    Dz.impactInit()
+    Dz.waves(); Dz.blessing(); Dz.towers(); Dz.skills(); Dz.prestige()
+    Dz.injury(); Dz.roll(); Dz.lobby(); Dz.selectSlot(); Dz.missions()
+    Dz.hq(); Dz.upgrade(); Dz.equip(); Dz.spear()
+end
+
 local Farm = {}
 
 Farm.track = function(model)
@@ -1312,6 +1853,12 @@ end
 Farm.fire = function(target, strat)
     if not target or not target.model or not target.model.Parent then return false end
     strat = strat or 1
+    -- v2.080: uu tien chuoi DxZ (Slash true -> Register nape -> Slash false) truoc moi duong khac
+    if not DxZ.halted() and DxZ.cycle(target.model) > 0 then
+        Farm.track(target.model)
+        if CFG.TopSlash then DxZ.pull(target.model) end
+        return true
+    end
     local nape = Targeting.napePos(target.model)
     if CFG.ArgJitter and nape then
         nape = nape + Vector3.new(rand(-0.35, 0.35), rand(-0.25, 0.15), rand(-0.35, 0.35))
@@ -2159,7 +2706,7 @@ UI.build = function()
     end
 
     -- tabs
-    local tabNames = { "Farm", "Kaitun", "Player", "ESP", "Spy", "Power", "Anti", "Web" }
+    local tabNames = { "Farm", "Kaitun", "Player", "ESP", "Spy", "Power", "Anti", "Web", "Dz" }
     local tabButtons, tabPages = {}, {}
     local tabRow = Instance.new("Frame")
     tabRow.Size = UDim2.new(1, 0, 0, 30)
@@ -2381,6 +2928,34 @@ UI.build = function()
         slider(s2, "Heartbeat (phut, 0=off)", "WebhookHeartbeat", 0, 60, 0, 4)
     end
 
+    -- ============ DZ PAGE ============
+    do
+        local tp = tabPages["Dz"]
+        local L, R = cols(tp.sf)
+        local s1 = section(L, "Mission auto", 1)
+        toggle(s1, "Auto tao + start mission", "DzMissions", nil, 1)
+        textbox(s1, "Map (Name)", "DzMName", "vd: Trost", 2)
+        dropdown(s1, "Loai (Type)", "DzMType", { "Raids", "Waves" }, 3)
+        dropdown(s1, "Do kho", "DzMDiff", { "Easy", "Normal", "Hard", "Severe", "Aberrant", "Hardest", "Freedom" }, 4)
+        textbox(s1, "Objective", "DzMObj", "vd: Colossal Titan", 5)
+        toggle(s1, "Auto chon slot", "DzAutoSelect", nil, 6)
+        slider(s1, "Slot", "DzSlot", 1, 6, 0, 7)
+        toggle(s1, "Auto ve lobby", "DzAutoLobby", nil, 8)
+
+        local s2 = section(R, "Trong mission + Lobby", 1)
+        toggle(s2, "Waves Update ping", "DzAutoWaves", nil, 1)
+        toggle(s2, "Auto Blessing", "DzAutoBlessing", nil, 2)
+        toggle(s2, "Auto Spear Towers quest", "DzAutoTowers", nil, 3)
+        toggle(s2, "Auto trang bi skill (lobby)", "DzAutoSkills", nil, 4)
+        dropdown(s2, "Skill trang bi", "DzSkillName", { "Red Flare", "Black Flare", "Order Rage", "SkillEquipPick", "SkillFamily", "Family", "Ackerman", "Yeager", "Helos" }, 5)
+        toggle(s2, "Auto Prestige (lobby)", "DzAutoPrestige", nil, 6)
+        dropdown(s2, "Prestige boost", "DzPresBoost", { "Luck", "EXP", "Gold" }, 7)
+        toggle(s2, "Auto heal Injury (lobby)", "DzAutoInjury", nil, 8)
+        dropdown(s2, "Injury part", "DzInjuryPart", { "Head" }, 9)
+        toggle(s2, "Auto Roll family (lobby)", "DzAutoRoll", nil, 10)
+        dropdown(s2, "Roll kind", "DzRollKind", { "table", "Normal", "string" }, 11)
+    end
+
     -- HUD
     do
         local hg = Instance.new("ScreenGui")
@@ -2440,6 +3015,8 @@ task.spawn(function()
         pcall(ESP.tick)
         pcall(Farm.tick)
         pcall(Kaitun.tick)
+        pcall(Crate.tick)
+        if CFG.FarmEnabled and not State.CrateBusy then pcall(DxZ.autoReload) end
         pcall(Webhook.pump)
         pcall(function()
             if UI.hudLabel then
@@ -2540,3 +3117,11 @@ end
 
 Webhook.send("Udum K307 Started", string.format("User **%s** | Place %s", tostring(LP and LP.Name or "?"), tostring(game.PlaceId)), 0x9B59B6)
 print("[UDUM] K307 loaded | Menu: " .. tostring(CFG.MenuKey))
+
+-- DxZ Suite loop doc lap
+task.spawn(function()
+    while true do
+        pcall(Dz.tick)
+        task.wait(1)
+    end
+end)
